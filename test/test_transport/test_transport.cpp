@@ -730,6 +730,54 @@ void test_receipt_timeout_callback_can_send() {
 	TEST_ASSERT_TRUE_MESSAGE(retry_sent, "Timeout callback should have sent its retry");
 }
 
+#if RNS_NEIGHBOR_PROBING
+// The job loop probes a neighbor that took packets and returned no proof.
+// Transport::outbound() waits while the job loop runs, so a probe sent from
+// inside the loop never returns and the node stops until its watchdog fires.
+// jobs() runs on a worker thread so that case fails here instead of hanging.
+void test_neighbor_probe_does_not_block_jobs() {
+	initRNS();
+	// The scan only runs on a node that answers probes itself.
+	const bool answers_probes = RNS::Reticulum::probe_destination_enabled();
+	RNS::Reticulum::probe_destination_enabled(true);
+
+	// A neighbor whose identity is known, so the probe can be addressed.
+	RNS::Identity neighbor(true);
+	RNS::Bytes neighbor_hash(neighbor.hash());
+	RNS::Identity::remember(RNS::Bytes("announce"), neighbor_hash, neighbor.get_public_key());
+	TEST_ASSERT_TRUE((bool)RNS::Identity::recall(neighbor_hash));
+
+	for (int i = 0; i <= RNS::Type::Transport::NEIGHBOR_SUSPICION_MIN_PKTS; i++) {
+		RNS::Transport::_record_neighbor_packet(neighbor_hash);
+	}
+
+	std::atomic<bool> finished(false);
+	std::thread runner([&finished]() {
+		for (int i = 0; i < 5; i++) {
+			RNS::Utilities::OS::sleep(0.5);
+			test_reticulum.loop();
+		}
+		finished = true;
+	});
+	for (int i = 0; i < 100 && !finished; i++) {
+		RNS::Utilities::OS::sleep(0.1);
+	}
+	if (!finished) {
+		// The worker is stuck in outbound() and every later send would be too.
+		printf("test_neighbor_probe_does_not_block_jobs: FAIL: Transport jobs did not return after probing a neighbor\n");
+		fflush(stdout);
+		std::_Exit(1);
+	}
+	runner.join();
+	RNS::Reticulum::probe_destination_enabled(answers_probes);
+
+	// The probe was sent, not just skipped.
+	auto it = RNS::Transport::neighbor_stats().find(neighbor_hash);
+	TEST_ASSERT_TRUE(it != RNS::Transport::neighbor_stats().end());
+	TEST_ASSERT_TRUE_MESSAGE(it->second.last_probe_at > 0, "Neighbor should have been probed");
+}
+#endif
+
 // ============================================================================
 // Test runner
 // ============================================================================
@@ -938,6 +986,9 @@ int runUnityTests(void) {
 	RUN_TEST(test_receipt_timeout_handler_capture);
 #endif
 	RUN_TEST(test_receipt_timeout_callback_can_send);
+#if RNS_NEIGHBOR_PROBING
+	RUN_TEST(test_neighbor_probe_does_not_block_jobs);
+#endif
 
 	return UNITY_END();
 }
